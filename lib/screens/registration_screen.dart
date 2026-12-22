@@ -3,6 +3,13 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'dart:io';
+
+import 'package:image_picker/image_picker.dart';
+
+import '../services/api_client.dart';
+import '../services/barter_store.dart';
+import '../services/media_utils.dart';
 import '../theme/app_theme.dart';
 
 class RegistrationScreen extends StatefulWidget {
@@ -19,7 +26,9 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
   final _addressController = TextEditingController();
 
   bool _obscurePassword = true;
-  String? _selectedPhotoName;
+  File? _selectedPhoto;
+  bool _isSubmitting = false;
+  String? _submitError;
 
   bool get _isNameValid => _nameController.text.trim().length >= 3;
 
@@ -33,7 +42,7 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
 
   bool get _isAddressValid => _addressController.text.trim().length >= 5;
 
-  bool get _isPhotoValid => _selectedPhotoName != null;
+  bool get _isPhotoValid => _selectedPhoto != null;
 
   bool get _isFormValid =>
       _isNameValid &&
@@ -51,35 +60,68 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
     super.dispose();
   }
 
-  void _pickSamplePhoto(String fileName) {
+  Future<void> _pickPhoto() async {
+  final picked = await ImagePicker().pickImage(source: ImageSource.gallery);
+  if (picked == null) return;
+  debugPrint('PICKED -> path=${picked.path} | mime=${picked.mimeType}');
+  try {
+    final compressed = await compressImage(picked);
+    if (!mounted) return;
     setState(() {
-      _selectedPhotoName = fileName;
+      _selectedPhoto = compressed;
+      _submitError = null;
     });
+  } on Object catch (error) {
+    if (!mounted) return;
+    setState(() => _submitError = 'Could not process image: $error');
   }
+}
 
-  void _submitRegistration() {
+  Future<void> _submitRegistration() async {
     if (!_isFormValid) return;
 
-    showDialog<void>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Account Pending Verification'),
-        content: Text(
-          'Thank you, ${_nameController.text.trim()}.\n\n'
-          'Your profile has been created with Status: Pending. '
-          'A Data Entry Operator or Admin will verify your details shortly.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () {
-              Navigator.of(context).pop();
-              Navigator.of(context).pop();
-            },
-            child: const Text('OK'),
+    setState(() {
+      _isSubmitting = true;
+      _submitError = null;
+    });
+    try {
+      final result = await BarterStore.instance.register(
+        fullName: _nameController.text.trim(),
+        phoneNumber: _phoneController.text.trim(),
+        password: _passwordController.text,
+        address: _addressController.text.trim(),
+        displayPicture: _selectedPhoto!,
+      );
+      if (!mounted) return;
+      await showDialog<void>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Account Pending Verification'),
+          content: Text(
+            'Thank you, ${_nameController.text.trim()}.\n\n'
+            'Your profile status is ${result['profile_status'] ?? 'Pending'}. '
+            'A Data Entry Operator or Admin will verify your details shortly.',
           ),
-        ],
-      ),
-    );
+          actions: [
+            TextButton(
+              onPressed: () {
+                Navigator.of(context).pop();
+                Navigator.of(context).pop();
+              },
+              child: const Text('OK'),
+            ),
+          ],
+        ),
+      );
+    } on ApiException catch (error) {
+      if (!mounted) return;
+      setState(() => _submitError = error.message);
+    } on Object catch (error) {
+      if (!mounted) return;
+      setState(() => _submitError = 'Registration failed. Retry: $error');
+    } finally {
+      if (mounted) setState(() => _isSubmitting = false);
+    }
   }
 
   @override
@@ -217,7 +259,10 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
                       const SizedBox(width: 12),
                       Expanded(
                         child: Text(
-                          _selectedPhotoName ?? 'No photo selected yet',
+                          _selectedPhoto?.path
+                                  .split(Platform.pathSeparator)
+                                  .last ??
+                              'No photo selected yet',
                           style: TextStyle(
                             color: _isPhotoValid
                                 ? Colors.black87
@@ -226,7 +271,7 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
                         ),
                       ),
                       OutlinedButton.icon(
-                        onPressed: () => _pickSamplePhoto('profile_photo.jpg'),
+                        onPressed: _isSubmitting ? null : _pickPhoto,
                         icon: const Icon(Icons.upload_file),
                         label: const Text('Select JPG'),
                       ),
@@ -237,17 +282,33 @@ class _RegistrationScreenState extends State<RegistrationScreen> {
             ),
             const SizedBox(height: 24),
 
+            if (_submitError != null) ...[
+              Text(_submitError!, style: const TextStyle(color: Colors.red)),
+              const SizedBox(height: 12),
+            ],
+
             // 6. Register Button (Disabled until all inputs pass validation)
             FilledButton(
-              onPressed: _isFormValid ? _submitRegistration : null,
+              onPressed: _isFormValid && !_isSubmitting
+                  ? _submitRegistration
+                  : null,
               style: FilledButton.styleFrom(
                 backgroundColor: AppTheme.actionGreen,
                 padding: const EdgeInsets.symmetric(vertical: 14),
               ),
-              child: const Text(
-                'Register',
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-              ),
+              child: _isSubmitting
+                  ? const SizedBox(
+                      height: 20,
+                      width: 20,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Text(
+                      'Register',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
             ),
           ],
         ),
