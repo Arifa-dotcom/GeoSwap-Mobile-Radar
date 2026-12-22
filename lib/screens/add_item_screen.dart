@@ -1,7 +1,12 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
+import 'package:geolocator/geolocator.dart';
+import 'package:image_picker/image_picker.dart';
 
 import '../models/barter_item.dart';
 import '../services/barter_store.dart';
+import '../services/media_utils.dart';
 import '../theme/app_theme.dart';
 
 class AddItemScreen extends StatefulWidget {
@@ -31,17 +36,26 @@ class _AddItemScreenState extends State<AddItemScreen> {
 
   String _selectedCategory = 'Electronics';
   String _selectedCondition = 'Good';
-  String? _selectedPhotoName;
+  final List<File> _selectedPhotos = [];
+  double? _latitude;
+  double? _longitude;
+  bool _isPublishing = false;
+  String? _errorMessage;
 
   bool get _isTitleValid => _titleController.text.trim().length >= 3;
   bool get _isDescriptionValid =>
-      _descriptionController.text.trim().length >= 10;
+      _descriptionController.text.trim().length > 20;
   bool get _isExchangeValid =>
       _desiredExchangeController.text.trim().length >= 2;
-  bool get _isPhotoValid => _selectedPhotoName != null;
+  bool get _isPhotoValid => _selectedPhotos.length >= 2;
+  bool get _isLocationValid => _latitude != null && _longitude != null;
 
   bool get _isFormValid =>
-      _isTitleValid && _isDescriptionValid && _isExchangeValid && _isPhotoValid;
+      _isTitleValid &&
+      _isDescriptionValid &&
+      _isExchangeValid &&
+      _isPhotoValid &&
+      _isLocationValid;
 
   @override
   void dispose() {
@@ -51,53 +65,175 @@ class _AddItemScreenState extends State<AddItemScreen> {
     super.dispose();
   }
 
-  void _pickSamplePhoto(String fileName) {
-    setState(() {
-      _selectedPhotoName = fileName;
-    });
+  Future<void> _pickPhotos() async {
+    final picked = await ImagePicker().pickMultiImage();
+    if (picked.isEmpty) return;
+    try {
+      final compressed = <File>[];
+      for (final image in picked) {
+        final extension = image.path.split('.').last.toLowerCase();
+        if (!{'jpg', 'jpeg', 'png'}.contains(extension)) continue;
+        compressed.add(await compressImage(image));
+      }
+      if (!mounted) return;
+      setState(() {
+        _selectedPhotos.addAll(compressed);
+        _errorMessage = _selectedPhotos.length < 2
+            ? 'Select at least two JPG or PNG photos.'
+            : null;
+      });
+    } on Object catch (error) {
+      if (!mounted) return;
+      setState(() => _errorMessage = 'Could not process photos: $error');
+    }
   }
 
-  void _publishItem() {
-    if (!_isFormValid) return;
+  Future<void> _useCurrentLocation() async {
+    try {
+      var permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
+      }
+      if (permission == LocationPermission.denied ||
+          permission == LocationPermission.deniedForever) {
+        throw const LocationServiceDisabledException();
+      }
+      final position = await Geolocator.getCurrentPosition();
+      if (!mounted) return;
+      setState(() {
+        _latitude = position.latitude;
+        _longitude = position.longitude;
+        _errorMessage = null;
+      });
+    } on Object catch (error) {
+      if (!mounted) return;
+      setState(
+        () => _errorMessage = 'Location unavailable. Set a manual pin. $error',
+      );
+    }
+  }
 
-    final newItem = BarterItem(
-      id: DateTime.now().millisecondsSinceEpoch.toString(),
-      title: _titleController.text.trim(),
-      category: _selectedCategory,
-      condition: _selectedCondition,
-      description: _descriptionController.text.trim(),
-      desiredExchange: _desiredExchangeController.text.trim(),
-      imageName: _selectedPhotoName!,
-      createdAt: DateTime.now(),
+  Future<void> _setManualLocation() async {
+    final latitudeController = TextEditingController(
+      text: _latitude?.toString() ?? '',
     );
-    BarterStore.instance.addItem(newItem);
-    widget.onItemCreated?.call(newItem);
-
-    showDialog<void>(
+    final longitudeController = TextEditingController(
+      text: _longitude?.toString() ?? '',
+    );
+    final coordinates = await showDialog<List<double>>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('Item Listed on Radar'),
-        content: Text(
-          '"${newItem.title}" (${newItem.condition}) has been queued for local barter.\n\n'
-          'Looking for: ${newItem.desiredExchange}',
+        title: const Text('Set Manual Map Pin'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: latitudeController,
+              keyboardType: const TextInputType.numberWithOptions(
+                decimal: true,
+                signed: true,
+              ),
+              decoration: const InputDecoration(labelText: 'Latitude'),
+            ),
+            TextField(
+              controller: longitudeController,
+              keyboardType: const TextInputType.numberWithOptions(
+                decimal: true,
+                signed: true,
+              ),
+              decoration: const InputDecoration(labelText: 'Longitude'),
+            ),
+          ],
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('Done'),
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () {
+              final latitude = double.tryParse(latitudeController.text.trim());
+              final longitude = double.tryParse(
+                longitudeController.text.trim(),
+              );
+              if (latitude == null ||
+                  longitude == null ||
+                  latitude < -90 ||
+                  latitude > 90 ||
+                  longitude < -180 ||
+                  longitude > 180) {
+                return;
+              }
+              Navigator.pop(context, [latitude, longitude]);
+            },
+            child: const Text('Use Pin'),
           ),
         ],
       ),
     );
+    latitudeController.dispose();
+    longitudeController.dispose();
+    if (coordinates != null && mounted) {
+      setState(() {
+        _latitude = coordinates[0];
+        _longitude = coordinates[1];
+        _errorMessage = null;
+      });
+    }
+  }
 
+  Future<void> _publishItem() async {
+    if (!_isFormValid) return;
     setState(() {
-      _titleController.clear();
-      _descriptionController.clear();
-      _desiredExchangeController.clear();
-      _selectedCategory = 'Electronics';
-      _selectedCondition = 'Good';
-      _selectedPhotoName = null;
+      _isPublishing = true;
+      _errorMessage = null;
     });
+    try {
+      final newItem = await BarterStore.instance.createListing(
+        title: _titleController.text.trim(),
+        description: _descriptionController.text.trim(),
+        category: _selectedCategory,
+        condition: _selectedCondition,
+        desiredExchange: _desiredExchangeController.text.trim(),
+        images: _selectedPhotos,
+        latitude: _latitude!,
+        longitude: _longitude!,
+      );
+      if (!mounted) return;
+      widget.onItemCreated?.call(newItem);
+      await showDialog<void>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Item Listed on Radar'),
+          content: Text(
+            '"${newItem.title}" (${newItem.condition}) has been queued for local barter.\n\n'
+            'Looking for: ${newItem.desiredExchange}',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('Done'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted) return;
+      setState(() {
+        _titleController.clear();
+        _descriptionController.clear();
+        _desiredExchangeController.clear();
+        _selectedCategory = 'Electronics';
+        _selectedCondition = 'Good';
+        _selectedPhotos.clear();
+        _latitude = null;
+        _longitude = null;
+      });
+    } on Object catch (error) {
+      if (!mounted) return;
+      setState(() => _errorMessage = error.toString());
+    } finally {
+      if (mounted) setState(() => _isPublishing = false);
+    }
   }
 
   @override
@@ -215,7 +351,7 @@ class _AddItemScreenState extends State<AddItemScreen> {
               border: const OutlineInputBorder(),
               errorText:
                   _descriptionController.text.isNotEmpty && !_isDescriptionValid
-                  ? 'Enter at least 10 characters'
+                  ? 'Enter more than 20 characters'
                   : null,
             ),
           ),
@@ -277,7 +413,9 @@ class _AddItemScreenState extends State<AddItemScreen> {
                     const SizedBox(width: 12),
                     Expanded(
                       child: Text(
-                        _selectedPhotoName ?? 'No item photo selected yet',
+                        _selectedPhotos.isEmpty
+                            ? 'No item photos selected'
+                            : '${_selectedPhotos.length} compressed photo(s) selected',
                         style: TextStyle(
                           color: _isPhotoValid
                               ? Colors.black87
@@ -286,7 +424,7 @@ class _AddItemScreenState extends State<AddItemScreen> {
                       ),
                     ),
                     OutlinedButton.icon(
-                      onPressed: () => _pickSamplePhoto('item_listing.jpg'),
+                      onPressed: _isPublishing ? null : _pickPhotos,
                       icon: const Icon(Icons.add_photo_alternate_outlined),
                       label: const Text('Select Photo'),
                     ),
@@ -297,14 +435,57 @@ class _AddItemScreenState extends State<AddItemScreen> {
           ),
           const SizedBox(height: 24),
 
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    _isLocationValid
+                        ? 'Pin: ${_latitude!.toStringAsFixed(5)}, ${_longitude!.toStringAsFixed(5)}'
+                        : 'Listing location required',
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    children: [
+                      OutlinedButton.icon(
+                        onPressed: _isPublishing ? null : _useCurrentLocation,
+                        icon: const Icon(Icons.my_location),
+                        label: const Text('Use GPS'),
+                      ),
+                      TextButton.icon(
+                        onPressed: _isPublishing ? null : _setManualLocation,
+                        icon: const Icon(Icons.place_outlined),
+                        label: const Text('Manual Pin'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (_errorMessage != null) ...[
+            const SizedBox(height: 12),
+            Text(_errorMessage!, style: const TextStyle(color: Colors.red)),
+          ],
+          const SizedBox(height: 24),
+
           // 6. Publish Button
           FilledButton.icon(
-            onPressed: _isFormValid ? _publishItem : null,
+            onPressed: _isFormValid && !_isPublishing ? _publishItem : null,
             icon: const Icon(Icons.publish),
-            label: const Text(
-              'Publish Item Listing',
-              style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-            ),
+            label: _isPublishing
+                ? const SizedBox(
+                    height: 20,
+                    width: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Text(
+                    'Publish Item Listing',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                  ),
             style: FilledButton.styleFrom(
               backgroundColor: AppTheme.actionGreen,
               padding: const EdgeInsets.symmetric(vertical: 14),
