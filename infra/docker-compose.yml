@@ -1,0 +1,54 @@
+services:
+  admin_web:
+    build:
+      context: ../admin_web
+    container_name: geoswap-admin-web
+    restart: unless-stopped
+    ports:
+      - "8081:80"
+    depends_on:
+      - backend
+
+  backend:
+    build:
+      context: ../backend
+    container_name: geoswap-backend
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-geoswap}:${POSTGRES_PASSWORD:-change-me}@postgres:5432/${POSTGRES_DB:-geoswap}
+      JWT_SECRET: ${JWT_SECRET:-development-only-secret-change-me}
+      JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
+      AES256_KEY: ${AES256_KEY:-replace-with-a-32-byte-base64-key}
+    ports:
+      - "8000:8000"
+    volumes:
+      - geoswap_media:/app/uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  postgres:
+    image: postgis/postgis:16-3.5
+    container_name: geoswap-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-geoswap}
+      POSTGRES_USER: ${POSTGRES_USER:-geoswap}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - geoswap_postgres_data:/var/lib/postgresql/data
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-geoswap} -d ${POSTGRES_DB:-geoswap}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  geoswap_postgres_data:
+    name: geoswap_postgres_data
+  geoswap_media:
+    name: geoswap_media
+
